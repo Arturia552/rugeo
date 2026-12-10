@@ -1,0 +1,28 @@
+# Build outputs
+/target
+
+# Version control
+.git
+.gitignore
+
+# Local configuration, secrets, and MMDB data
+config.toml
+**/config.toml
+*.mmdb
+**/*.mmdb
+/data
+.env
+.env.*
+
+# Files not required for release binary build
+Dockerfile
+.dockerignore
+README.md
+/tests
+
+# Editor and OS files
+.vscode
+.idea
+*.swp
+.DS_Store
+Thumbs.db
