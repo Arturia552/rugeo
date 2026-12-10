@@ -1,7 +1,9 @@
-//! Core configuration, error handling, and response models for the `rugeo` service.
+//! Core configuration, error handling, geolocation engine, and response models for `rugeo`.
 
 pub mod config;
 pub mod error;
+pub mod geo;
+pub mod iso_country;
 pub mod model;
 
 pub use config::{
@@ -9,4 +11,6 @@ pub use config::{
     MmdbUpdateConfig, ServerConfig, UpdateMode, resolve_config_path, resolve_config_path_from_env,
 };
 pub use error::{AppError, AppResult};
+pub use geo::{GeoEngine, GeoLookupResult};
+pub use iso_country::{CountryNames, lookup_country, lookup_country_en, lookup_country_zh};
 pub use model::{ErrorResponse, GeoLookupResponse, HealthResponse, IpLookupResponse};
