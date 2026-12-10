@@ -42,6 +42,10 @@ jobs:
         shell: bash
         run: |
           docker build --platform linux/amd64 -t "$IMAGE" .
+          status=0
+          output=$(docker run --rm "$IMAGE" --config /missing-ci.toml 2>&1) || status=$?
+          test "$status" -eq 1
+          grep -F '/missing-ci.toml' <<< "$output"
           docker save "$IMAGE" | gzip > "$RUNNER_TEMP/$ASSET"
       - name: Publish release
         env:
