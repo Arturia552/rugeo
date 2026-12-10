@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{env, fmt, fs};
 
+use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing_subscriber::EnvFilter;
 
@@ -585,15 +586,6 @@ fn is_valid_log_level(level: &str) -> bool {
 }
 
 fn validate_http_url(raw: &str) -> AppResult<()> {
-    let rest = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .ok_or_else(|| {
-            AppError::Config(
-                "mmdb.update.custom_url must start with 'http://' or 'https://'".to_owned(),
-            )
-        })?;
-
     if raw
         .chars()
         .any(|c| c.is_ascii_whitespace() || c.is_control())
@@ -603,11 +595,14 @@ fn validate_http_url(raw: &str) -> AppResult<()> {
         ));
     }
 
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    if host.is_empty() {
+    let parsed = Url::parse(raw)
+        .map_err(|_| AppError::Config("mmdb.update.custom_url is not a valid URL".to_owned()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::Config(
+            "mmdb.update.custom_url must start with 'http://' or 'https://'".to_owned(),
+        ));
+    }
+    if !parsed.has_host() {
         return Err(AppError::Config(
             "mmdb.update.custom_url must include a non-empty host".to_owned(),
         ));
@@ -616,31 +611,24 @@ fn validate_http_url(raw: &str) -> AppResult<()> {
 }
 
 fn redact_url(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return REDACTED.to_owned();
-    };
-
-    let before_fragment = rest.split_once('#').map_or(rest, |(head, _)| head);
-    let (without_query, has_query) = match before_fragment.split_once('?') {
-        Some((head, _)) => (head, true),
-        None => (before_fragment, false),
-    };
-
-    let (authority, path) = match without_query.find('/') {
-        Some(idx) => (&without_query[..idx], &without_query[idx..]),
-        None => (without_query, ""),
-    };
-
-    let redacted_authority = match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{REDACTED}@{host}"),
-        None => authority.to_owned(),
-    };
-
-    if has_query {
-        format!("{scheme}://{redacted_authority}{path}?{REDACTED}")
-    } else {
-        format!("{scheme}://{redacted_authority}{path}")
+    if let Ok(parsed) = Url::parse(raw) {
+        let scheme = parsed.scheme();
+        let host = parsed.host_str().unwrap_or("");
+        let port_part = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+        let authority = if !parsed.username().is_empty() || parsed.password().is_some() {
+            format!("{REDACTED}@{host}{port_part}")
+        } else {
+            format!("{host}{port_part}")
+        };
+        let path = parsed.path();
+        return if parsed.query().is_some() {
+            format!("{scheme}://{authority}{path}?{REDACTED}")
+        } else {
+            format!("{scheme}://{authority}{path}")
+        };
     }
+
+    REDACTED.to_owned()
 }
 
 #[cfg(test)]
@@ -743,8 +731,12 @@ format = "json"
     fn example_template_parses_and_validates() {
         let cfg = Config::from_toml_str(include_str!("../config.example.toml"))
             .expect("config.example.toml must be valid");
-        assert_eq!(cfg.update_mode(), UpdateMode::StaticLocal);
-        assert!(cfg.is_update_degraded());
+        assert_eq!(cfg.update_mode(), UpdateMode::CustomUrl);
+        assert!(!cfg.is_update_degraded());
+        assert_eq!(
+            cfg.mmdb.update.custom_url(),
+            Some("https://cdn.jsdelivr.net/npm/geolite2-city/GeoLite2-City.mmdb.gz")
+        );
     }
 
     #[test]
@@ -872,6 +864,18 @@ maxmind_license_key = "key-xyz"
             (
                 "[mmdb.update]\ncustom_url = \"https://\"\n",
                 "missing custom_url host",
+            ),
+            (
+                "[mmdb.update]\ncustom_url = \"https://:8080/db.mmdb\"\n",
+                "empty custom_url host with port",
+            ),
+            (
+                "[mmdb.update]\ncustom_url = \"https://mirror.example.com:99999/db.mmdb\"\n",
+                "out-of-range custom_url port",
+            ),
+            (
+                "[mmdb.update]\ncustom_url = \"https://[::1/db.mmdb\"\n",
+                "malformed ipv6 custom_url host",
             ),
             (
                 "[mmdb.update]\ncustom_url = \"https://example.com/a b.mmdb\"\n",

@@ -33,7 +33,7 @@ cp config.example.toml config.toml
 | `mmdb.update.maxmind_edition_id` | `"GeoLite2-City"` | MaxMind 官方数据库版本 ID |
 | `mmdb.update.maxmind_account_id` | `""` | MaxMind Account ID（需与 License Key 成对配置） |
 | `mmdb.update.maxmind_license_key` | `""` | MaxMind License Key |
-| `mmdb.update.custom_url` | `""` | 自定义 HTTP/HTTPS 下载地址（支持 `.mmdb` 与 `.tar.gz`） |
+| `mmdb.update.custom_url` | `""` | 自定义 HTTP/HTTPS 下载地址（支持 `.mmdb`、`.mmdb.gz` 与 `.tar.gz`） |
 | `logging.level` | `"info"` | 日志级别或 `EnvFilter` 表达式（如 `"info,rugeo=debug"`） |
 | `logging.format` | `"compact"` | 日志格式：`compact`（别名 `text`）、`pretty`、`json` |
 
@@ -42,7 +42,7 @@ cp config.example.toml config.toml
 当 `mmdb.update.enabled = true` 时，更新模式按以下优先级解析：
 
 1. `maxmind_official`: 同时配置了 `maxmind_account_id` 与 `maxmind_license_key`（只配置其一会在启动校验阶段失败），使用 Basic Auth 从 MaxMind 官方接口下载 `tar.gz` 并提取 `.mmdb`。
-2. `custom_url`: 未配置 MaxMind 凭证但配置了 `custom_url`，自动识别并处理原始 `.mmdb` 或 `.tar.gz` 归档，适合对接内网制品库或镜像源。
+2. `custom_url`: 未配置 MaxMind 凭证但配置了 `custom_url`，自动识别并处理原始 `.mmdb`、`.mmdb.gz` 或 `.tar.gz` 归档，适合对接公共 CDN 镜像或内网制品库。
 3. `static_local`（降级）: `enabled = true` 但未配置任何远程源时，自动降级为静态模式并打印告警日志。
 
 设置 `mmdb.update.enabled = false` 可显式启用 `static_local` 静态模式，服务不会发起任何远程请求。
@@ -50,7 +50,7 @@ cp config.example.toml config.toml
 运行行为说明：
 
 - 启动时优先加载本地 `mmdb.path`；若本地文件不存在或损坏，`static_local` 模式会直接退出，远程更新模式则会先执行一次初始下载再启动监听。
-- 定时更新流程为：下载 -> 解压（若为 `.tar.gz`）-> 内存校验 -> 同目录写临时文件并原子重命名 -> `ArcSwap` 无锁热切换。任意步骤失败都会保留现有数据库和磁盘文件。
+- 定时更新流程为：下载 -> 解压（若为 `.mmdb.gz` 或 `.tar.gz`）-> 内存校验 -> 同目录写临时文件并原子重命名 -> `ArcSwap` 无锁热切换。任意步骤失败都会保留现有数据库和磁盘文件。
 - 日志与错误信息中的凭证、URL 用户信息与查询参数会自动脱敏。
 
 ## 本地启动

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
+use jiff::fmt::temporal::DateTimePrinter;
 use maxminddb::{MaxMindDbError, Reader, WithinOptions, geoip2};
 use serde::{Deserialize, Serialize};
 
@@ -57,15 +58,15 @@ pub struct MmdbHealthInfo {
     /// Database type reported in MMDB metadata (for example, `"GeoLite2-City"`).
     pub database_type: Option<String>,
     /// Database build timestamp derived from MMDB `build_epoch`.
-    pub build_time: Option<DateTime<Utc>>,
+    pub build_time: Option<Timestamp>,
     /// Timestamp when the currently active MMDB snapshot was loaded into memory.
-    pub loaded_at: Option<DateTime<Utc>>,
+    pub loaded_at: Option<Timestamp>,
     /// Effective MMDB update mode derived from configuration.
     pub update_mode: UpdateMode,
     /// Timestamp of the most recent remote update attempt.
-    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_attempt_at: Option<Timestamp>,
     /// Timestamp of the most recent successful remote update.
-    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<Timestamp>,
     /// Redacted error message from the most recent failed update attempt, cleared on success.
     pub last_error: Option<String>,
 }
@@ -79,7 +80,7 @@ impl MmdbHealthInfo {
         self.last_success_at
             .or(self.loaded_at)
             .or(self.build_time)
-            .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .map(format_rfc3339_secs)
     }
 
     fn unloaded(update_mode: UpdateMode) -> Self {
@@ -160,7 +161,7 @@ impl MmdbStore {
     pub fn from_bytes(bytes: Vec<u8>, update_mode: UpdateMode) -> AppResult<Self> {
         let reader = load_validated_reader(bytes)?;
         let store = Self::new(update_mode);
-        store.install_local_reader(reader, Utc::now());
+        store.install_local_reader(reader, Timestamp::now());
         Ok(store)
     }
 
@@ -338,7 +339,7 @@ impl MmdbStore {
     pub fn reload_from_bytes(&self, bytes: Vec<u8>) -> AppResult<()> {
         let size_bytes = bytes.len();
         let reader = load_validated_reader(bytes)?;
-        self.install_local_reader(reader, Utc::now());
+        self.install_local_reader(reader, Timestamp::now());
         let health = self.health_info();
         let build_time = format_optional_time(health.build_time);
         tracing::info!(
@@ -367,7 +368,7 @@ impl MmdbStore {
         self.reload_from_bytes(bytes)
     }
 
-    fn install_local_reader(&self, reader: Reader<Vec<u8>>, loaded_at: DateTime<Utc>) {
+    fn install_local_reader(&self, reader: Reader<Vec<u8>>, loaded_at: Timestamp) {
         let database_type = reader.metadata().database_type.clone();
         let build_time = build_time_from_epoch(reader.metadata().build_epoch);
         let reader = Arc::new(reader);
@@ -390,8 +391,8 @@ impl MmdbStore {
     pub(crate) fn swap_validated_reader(
         &self,
         reader: Reader<Vec<u8>>,
-        attempted_at: DateTime<Utc>,
-        succeeded_at: DateTime<Utc>,
+        attempted_at: Timestamp,
+        succeeded_at: Timestamp,
     ) {
         let database_type = reader.metadata().database_type.clone();
         let build_time = build_time_from_epoch(reader.metadata().build_epoch);
@@ -412,7 +413,7 @@ impl MmdbStore {
         });
     }
 
-    pub(crate) fn record_update_failure(&self, attempted_at: DateTime<Utc>, error_message: String) {
+    pub(crate) fn record_update_failure(&self, attempted_at: Timestamp, error_message: String) {
         self.snapshot.rcu(|current| {
             let mut health = current.health.clone();
             health.last_attempt_at = Some(attempted_at);
@@ -446,7 +447,7 @@ async fn try_load_local_store(
             match reader_result {
                 Ok(reader) => {
                     let store = MmdbStore::new(update_mode);
-                    store.install_local_reader(reader, Utc::now());
+                    store.install_local_reader(reader, Timestamp::now());
                     let health = store.health_info();
                     let build_time = format_optional_time(health.build_time);
                     tracing::info!(
@@ -625,14 +626,19 @@ fn non_empty_owned(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn build_time_from_epoch(build_epoch: u64) -> Option<DateTime<Utc>> {
+fn build_time_from_epoch(build_epoch: u64) -> Option<Timestamp> {
     i64::try_from(build_epoch)
         .ok()
-        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .and_then(|secs| Timestamp::from_second(secs).ok())
 }
 
-fn format_optional_time(ts: Option<DateTime<Utc>>) -> Option<String> {
-    ts.map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
+pub(crate) fn format_rfc3339_secs(ts: Timestamp) -> String {
+    static PRINTER: DateTimePrinter = DateTimePrinter::new().precision(Some(0));
+    PRINTER.timestamp_to_string(&ts)
+}
+
+fn format_optional_time(ts: Option<Timestamp>) -> Option<String> {
+    ts.map(format_rfc3339_secs)
 }
 
 #[cfg(test)]
@@ -1050,7 +1056,7 @@ mod tests {
         assert_eq!(health.database_type.as_deref(), Some("GeoLite2-City"));
         assert_eq!(
             health.build_time,
-            DateTime::from_timestamp(1_700_000_000, 0)
+            Timestamp::from_second(1_700_000_000).ok()
         );
         assert!(health.loaded_at.is_some());
         assert_eq!(health.update_mode, UpdateMode::StaticLocal);
@@ -1179,7 +1185,7 @@ mod tests {
         assert_eq!(health.database_type.as_deref(), Some("GeoIP2-City"));
         assert_eq!(
             health.build_time,
-            DateTime::from_timestamp(1_710_000_000, 0)
+            Timestamp::from_second(1_710_000_000).ok()
         );
 
         let swapped = store

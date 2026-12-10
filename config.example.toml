@@ -19,7 +19,7 @@ timeout_secs = 60
 maxmind_edition_id = "GeoLite2-City"
 maxmind_account_id = ""
 maxmind_license_key = ""
-custom_url = ""
+custom_url = "https://cdn.jsdelivr.net/npm/geolite2-city/GeoLite2-City.mmdb.gz"
 
 [logging]
 # Supports a single level (trace/debug/info/warn/error/off) or EnvFilter directives.

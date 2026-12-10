@@ -1,14 +1,14 @@
 //! MMDB remote downloader, archive extractor, atomic disk persister, and periodic update scheduler.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
+use jiff::Timestamp;
 use maxminddb::Reader;
 use reqwest::{Client, Url};
 use tar::Archive;
@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{MmdbConfig, MmdbUpdateConfig, UpdateMode};
 use crate::error::{AppError, AppResult};
-use crate::mmdb::{MmdbStore, validate_mmdb_slice};
+use crate::mmdb::{MmdbStore, format_rfc3339_secs, validate_mmdb_slice};
 
 const MAXMIND_DOWNLOAD_BASE_URL: &str = "https://download.maxmind.com";
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
@@ -27,6 +27,9 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const MAX_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
 /// Upper bound on decompressed `.mmdb` payload size (512 MiB).
 const MAX_MMDB_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on total decompressed bytes read from a gzip/tar.gz stream (528 MiB).
+const MAX_ARCHIVE_DECOMPRESSED_BYTES: usize = MAX_MMDB_BYTES + 16 * 1024 * 1024;
+const TAR_BLOCK_SIZE: usize = 512;
 /// Cap initial vector pre-allocation to avoid trusting oversized headers/tar metadata.
 const MAX_INITIAL_ALLOC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEMP_FILE_ATTEMPTS: usize = 64;
@@ -83,7 +86,7 @@ impl MmdbUpdater {
 
     /// Executes a single remote update cycle and hot-swaps `store` on success.
     ///
-    /// Flow: download -> extract `.mmdb` (if `.tar.gz`) -> validate in memory ->
+    /// Flow: download -> extract `.mmdb` (if `.tar.gz` or `.mmdb.gz`) -> validate in memory ->
     /// write temp file in the target directory & atomic rename -> `ArcSwap` hot swap.
     ///
     /// On any failure, the previously active reader in `store` and any existing file on disk
@@ -92,10 +95,10 @@ impl MmdbUpdater {
     /// # Errors
     /// Returns [`AppError::Mmdb`] if remote updates are disabled or any update step fails.
     pub async fn update_once(&self, store: &MmdbStore, config: &MmdbConfig) -> AppResult<()> {
-        let attempted_at = Utc::now();
+        let attempted_at = Timestamp::now();
         match self.perform_update(config).await {
             Ok(reader) => {
-                let succeeded_at = Utc::now();
+                let succeeded_at = Timestamp::now();
                 store.swap_validated_reader(reader, attempted_at, succeeded_at);
                 Ok(())
             }
@@ -251,7 +254,7 @@ pub(crate) fn spawn_updater_task_inner(
                 Ok(updater) => updater,
                 Err(err) => {
                     let sanitized = sanitize_error_message(&error_detail(&err), &config.update);
-                    store.record_update_failure(Utc::now(), sanitized.clone());
+                    store.record_update_failure(Timestamp::now(), sanitized.clone());
                     tracing::error!(
                         %mode,
                         error = %sanitized,
@@ -294,9 +297,7 @@ pub(crate) fn spawn_updater_task_inner(
                     match result {
                         Ok(()) => {
                             let health = store.health_info();
-                            let build_time = health
-                                .build_time
-                                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true));
+                            let build_time = health.build_time.map(format_rfc3339_secs);
                             tracing::info!(
                                 %mode,
                                 path = %config.path.display(),
@@ -410,15 +411,94 @@ fn build_maxmind_download_url(base_url: &str, edition_id: &str) -> AppResult<Url
 
 fn extract_mmdb_bytes(raw_payload: Vec<u8>) -> AppResult<Vec<u8>> {
     if raw_payload.starts_with(&GZIP_MAGIC) {
-        extract_mmdb_from_tar_gz(&raw_payload)
+        extract_mmdb_from_gzip(&raw_payload)
     } else {
         Ok(raw_payload)
     }
 }
 
-fn extract_mmdb_from_tar_gz(archive_bytes: &[u8]) -> AppResult<Vec<u8>> {
-    let decoder = GzDecoder::new(archive_bytes);
-    let mut archive = Archive::new(decoder);
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn is_valid_tar_header(block: &[u8]) -> bool {
+    if block.len() < TAR_BLOCK_SIZE || block.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let Ok(checksum_str) = std::str::from_utf8(&block[148..156]) else {
+        return false;
+    };
+    let trimmed = checksum_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let Ok(expected) = u32::from_str_radix(trimmed, 8) else {
+        return false;
+    };
+    let actual: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(idx, &b)| {
+            if (148..156).contains(&idx) {
+                u32::from(b' ')
+            } else {
+                u32::from(b)
+            }
+        })
+        .sum();
+    actual == expected
+}
+
+fn extract_mmdb_from_gzip(compressed_bytes: &[u8]) -> AppResult<Vec<u8>> {
+    let mut decoder =
+        GzDecoder::new(compressed_bytes).take((MAX_ARCHIVE_DECOMPRESSED_BYTES as u64) + 1);
+    let mut first_block = [0u8; TAR_BLOCK_SIZE];
+    let first_len = read_up_to(&mut decoder, &mut first_block)
+        .map_err(|err| AppError::Mmdb(format!("failed to decompress gzip payload: {err}")))?;
+
+    if first_len == 0 {
+        return Err(AppError::Mmdb(
+            "decompressed gzip payload is empty".to_owned(),
+        ));
+    }
+
+    if is_valid_tar_header(&first_block[..first_len]) {
+        return extract_mmdb_from_tar(first_block[..first_len].chain(decoder));
+    }
+
+    let mut buf = Vec::with_capacity(
+        compressed_bytes
+            .len()
+            .saturating_mul(2)
+            .max(first_len)
+            .min(MAX_INITIAL_ALLOC_BYTES),
+    );
+    buf.extend_from_slice(&first_block[..first_len]);
+
+    let remaining_limit = (MAX_MMDB_BYTES as u64).saturating_sub(first_len as u64) + 1;
+    decoder
+        .take(remaining_limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| AppError::Mmdb(format!("failed to decompress gzip mmdb payload: {err}")))?;
+
+    if buf.len() > MAX_MMDB_BYTES {
+        return Err(AppError::Mmdb(format!(
+            "decompressed mmdb payload exceeds maximum allowed size of {MAX_MMDB_BYTES} bytes"
+        )));
+    }
+
+    tracing::debug!(size_bytes = buf.len(), "已解压 gzip 格式 MMDB 文件");
+    Ok(buf)
+}
+
+fn extract_mmdb_from_tar<R: Read>(reader: R) -> AppResult<Vec<u8>> {
+    let mut archive = Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|err| AppError::Mmdb(format!("failed to read tar.gz archive entries: {err}")))?;
@@ -792,6 +872,12 @@ mod tests {
             .build()
     }
 
+    fn build_gz(content: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(content).expect("write gzip payload");
+        encoder.finish().expect("finish gzip stream")
+    }
+
     fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = tar::Builder::new(encoder);
@@ -884,12 +970,54 @@ mod tests {
         assert!(health.loaded);
         assert_eq!(
             health.build_time,
-            chrono::DateTime::from_timestamp(1_720_000_000, 0)
+            Timestamp::from_second(1_720_000_000).ok()
         );
         assert!(health.last_attempt_at.is_some());
         assert!(health.last_success_at.is_some());
         assert!(health.last_error.is_none());
 
+        assert_eq!(fs::read(&db_path).expect("read persisted file"), v2);
+        assert!(list_tmp_files(dir.path()).is_empty(), "temp file leaked");
+    }
+
+    #[tokio::test]
+    async fn custom_url_gzip_mmdb_update_decompresses_persists_and_hot_swaps() {
+        let dir = TempDir::new("gzip-mmdb");
+        let db_path = dir.file("GeoLite2-City.mmdb");
+        let v1 = v1_mmdb();
+        let v2 = v2_mmdb();
+        let v2_gz = build_gz(&v2);
+        fs::write(&db_path, &v1).expect("seed v1");
+
+        let v2_gz_body = v2_gz.clone();
+        let app = Router::new().route(
+            "/GeoLite2-City.mmdb.gz",
+            get(move || {
+                let body = v2_gz_body.clone();
+                async move { (StatusCode::OK, body) }
+            }),
+        );
+        let server = MockServer::start(app).await;
+
+        let mut cfg = MmdbConfig {
+            path: db_path.clone(),
+            ..MmdbConfig::default()
+        };
+        cfg.update.custom_url = Some(format!("{}/GeoLite2-City.mmdb.gz", server.base_url));
+
+        let store = MmdbStore::from_file(&db_path, cfg.update_mode()).expect("load v1");
+        let updater = MmdbUpdater::new(Duration::from_secs(5)).expect("create updater");
+        updater
+            .update_once(&store, &cfg)
+            .await
+            .expect("gzip mmdb update must succeed");
+
+        let lookup = store
+            .lookup_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+            .expect("lookup v2")
+            .expect("hit");
+        assert_eq!(lookup.country_code.as_deref(), Some("SG"));
+        assert_eq!(lookup.country_name_zh.as_deref(), Some("新加坡"));
         assert_eq!(fs::read(&db_path).expect("read persisted file"), v2);
         assert!(list_tmp_files(dir.path()).is_empty(), "temp file leaked");
     }
@@ -1029,6 +1157,7 @@ mod tests {
         fs::write(&db_path, &v1).expect("seed v1");
 
         let bad_gzip: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
+        let corrupt_gz_mmdb = build_gz(b"not-valid-mmdb");
         let tar_without_mmdb = build_tar_gz(&[("README.txt", b"only docs")]);
         let tar_with_corrupt_mmdb = build_tar_gz(&[("GeoLite2-City.mmdb", b"not-valid-mmdb")]);
 
@@ -1041,6 +1170,13 @@ mod tests {
                 "/bad-gzip",
                 get(move || {
                     let body = bad_gzip.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/corrupt-gz",
+                get(move || {
+                    let body = corrupt_gz_mmdb.clone();
                     async move { (StatusCode::OK, body) }
                 }),
             )
@@ -1063,7 +1199,13 @@ mod tests {
         let store = MmdbStore::from_file(&db_path, UpdateMode::CustomUrl).expect("load v1");
         let updater = MmdbUpdater::new(Duration::from_secs(5)).expect("create updater");
 
-        for endpoint in ["/bad-raw", "/bad-gzip", "/no-mmdb", "/corrupt-in-tar"] {
+        for endpoint in [
+            "/bad-raw",
+            "/bad-gzip",
+            "/corrupt-gz",
+            "/no-mmdb",
+            "/corrupt-in-tar",
+        ] {
             let mut cfg = MmdbConfig {
                 path: db_path.clone(),
                 ..MmdbConfig::default()

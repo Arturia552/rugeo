@@ -10,8 +10,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
-use chrono::DateTime;
 use http_body_util::BodyExt;
+use jiff::Timestamp;
 use rugeo::{
     AppState, GeoEngine, GeoLookupResponse, HealthResponse, IpLookupResponse, MmdbConfig,
     MmdbStore, UpdateMode, build_router, spawn_updater_task,
@@ -693,7 +693,9 @@ async fn health_endpoint_unloaded_degradation_and_hot_swap() {
             .mmdb_updated_at
             .as_deref()
             .expect("loaded store must report mmdb_updated_at");
-        DateTime::parse_from_rfc3339(updated_at).expect("mmdb_updated_at must be valid RFC3339");
+        updated_at
+            .parse::<Timestamp>()
+            .expect("mmdb_updated_at must be valid RFC3339");
     }
 
     // 2. Unloaded store: /health -> 503 degraded, /v1/ip -> 503, /v1/geo -> still 200.
