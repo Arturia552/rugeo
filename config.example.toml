@@ -1,0 +1,28 @@
+# Copy this file to config.toml and fill in your environment values.
+# config.toml is ignored by git to prevent committing credentials.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[mmdb]
+path = "data/GeoLite2-City.mmdb"
+
+[mmdb.update]
+# Update mode precedence when enabled = true:
+#   1. maxmind_official: both maxmind_account_id and maxmind_license_key are set
+#   2. custom_url: custom_url is set
+#   3. static_local: degraded fallback when neither remote source is configured
+enabled = true
+interval_hours = 24
+timeout_secs = 60
+maxmind_edition_id = "GeoLite2-City"
+maxmind_account_id = ""
+maxmind_license_key = ""
+custom_url = ""
+
+[logging]
+# Supports a single level (trace/debug/info/warn/error/off) or EnvFilter directives.
+level = "info"
+# Supported formats: compact (alias: text), pretty, json
+format = "compact"
