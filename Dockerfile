@@ -1,13 +1,13 @@
-FROM rust:1-bookworm AS builder
+FROM rust:bookworm AS builder
 
 WORKDIR /usr/src/rugeo
 
 # Cache dependency compilation separately from application source changes.
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && printf 'pub fn _stub() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
-    && cargo build --release --bin rugeo \
+    && cargo build --locked --release --bin rugeo \
     && rm -rf src \
        target/release/rugeo \
        target/release/rugeo.d \
@@ -17,7 +17,7 @@ RUN mkdir -p src \
        target/release/.fingerprint/rugeo-*
 
 COPY src ./src
-RUN cargo build --release --bin rugeo
+RUN cargo build --locked --release --bin rugeo
 
 FROM debian:bookworm-slim AS runtime
 

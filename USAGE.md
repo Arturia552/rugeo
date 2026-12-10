@@ -186,6 +186,14 @@ curl -s "http://127.0.0.1:8080/v1/geo?lat=39.9289&lon=116.3883"
 
 ### 构建镜像
 
+如使用 Release 提供的 Linux amd64 镜像，下载对应版本的附件后即可导入。例如：
+
+```bash
+docker load -i rugeo-v0.1.0-linux-amd64.tar.gz
+```
+
+导入后的镜像名为 `rugeo:v0.1.0`，可用在下方运行命令中。也可以从源码构建：
+
 ```bash
 docker build -t rugeo:latest .
 ```

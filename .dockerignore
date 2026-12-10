@@ -17,7 +17,8 @@ config.toml
 # Files not required for release binary build
 Dockerfile
 .dockerignore
-README.md
+USAGE.md
+/.github
 /tests
 
 # Editor and OS files
