@@ -2,15 +2,17 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{Request, Response, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
-use tower_http::LatencyUnit;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnResponse, TraceLayer};
-use tracing::Level;
+use tower_http::classify::ServerErrorsFailureClass;
+use tower_http::trace::TraceLayer;
+use tracing::Span;
 
 use crate::error::{AppError, AppResult};
 use crate::geo::GeoEngine;
@@ -60,16 +62,33 @@ impl AppState {
 /// Intentionally mounts no authentication, rate-limiting, or CORS middleware.
 pub fn build_router(state: AppState) -> Router {
     let trace_layer = TraceLayer::new_for_http()
-        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+        .make_span_with(|request: &Request<Body>| {
+            tracing::info_span!(
+                "http_request",
+                method = %request.method(),
+                uri = %request.uri(),
+            )
+        })
+        .on_request(|_request: &Request<Body>, _span: &Span| {
+            tracing::debug!("收到 HTTP 请求");
+        })
         .on_response(
-            DefaultOnResponse::new()
-                .level(Level::INFO)
-                .latency_unit(LatencyUnit::Millis),
+            |response: &Response<Body>, latency: Duration, _span: &Span| {
+                tracing::info!(
+                    status = response.status().as_u16(),
+                    latency_ms = latency.as_millis(),
+                    "HTTP 请求处理完成"
+                );
+            },
         )
         .on_failure(
-            DefaultOnFailure::new()
-                .level(Level::ERROR)
-                .latency_unit(LatencyUnit::Millis),
+            |error: ServerErrorsFailureClass, latency: Duration, _span: &Span| {
+                tracing::error!(
+                    classification = %error,
+                    latency_ms = latency.as_millis(),
+                    "HTTP 请求处理失败"
+                );
+            },
         );
 
     Router::new()
@@ -88,10 +107,12 @@ async fn handle_ip_lookup(
     let pairs = extract_query_pairs(query)?;
     let ip = parse_ip_query(&pairs)?;
 
-    let record = state
-        .mmdb_store
-        .lookup_ip(ip)?
-        .ok_or_else(|| AppError::NotFound(format!("no geolocation record found for ip {ip}")))?;
+    let Some(record) = state.mmdb_store.lookup_ip(ip)? else {
+        tracing::debug!(%ip, "MMDB 未命中该 IP 记录");
+        return Err(AppError::NotFound(format!(
+            "no geolocation record found for ip {ip}"
+        )));
+    };
 
     let (lat, lon) = match record.coordinates {
         Some((lat, lon)) => (Some(lat), Some(lon)),
@@ -101,9 +122,19 @@ async fn handle_ip_lookup(
     // Enrich missing MMDB timezone via offline GeoEngine when valid coordinates exist.
     let time_zone = match record.time_zone {
         Some(tz) => Some(tz),
-        None => record
-            .coordinates
-            .and_then(|(lat, lon)| state.geo_engine.lookup_timezone(lat, lon)),
+        None => record.coordinates.and_then(|(lat, lon)| {
+            let enriched = state.geo_engine.lookup_timezone(lat, lon);
+            if let Some(ref tz) = enriched {
+                tracing::debug!(
+                    %ip,
+                    lat,
+                    lon,
+                    time_zone = %tz,
+                    "MMDB 记录缺少时区，已通过离线引擎补齐"
+                );
+            }
+            enriched
+        }),
     };
 
     let has_any_field = lat.is_some()
@@ -114,10 +145,18 @@ async fn handle_ip_lookup(
         || time_zone.is_some();
 
     if !has_any_field {
+        tracing::debug!(%ip, "MMDB 记录不包含有效地理字段，返回未命中");
         return Err(AppError::NotFound(format!(
             "no geolocation record found for ip {ip}"
         )));
     }
+
+    tracing::debug!(
+        %ip,
+        country_code = ?record.country_code,
+        time_zone = ?time_zone,
+        "IP 地理信息查询成功"
+    );
 
     Ok(Json(IpLookupResponse {
         ip: ip.to_string(),
@@ -137,14 +176,26 @@ async fn handle_geo_lookup(
     let pairs = extract_query_pairs(query)?;
     let (lat, lon) = parse_geo_query(&pairs)?;
     let result = state.geo_engine.lookup_geo(lat, lon)?;
+    tracing::debug!(
+        lat,
+        lon,
+        country_code = ?result.country_code,
+        time_zone = ?result.time_zone,
+        "经纬度地理信息反查成功"
+    );
     Ok(Json(result.into()))
 }
 
 async fn handle_health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
     let info = state.mmdb_store.health_info();
     let (status_code, status) = if info.loaded {
+        tracing::debug!(update_mode = %info.update_mode, "健康检查通过");
         (StatusCode::OK, "ok")
     } else {
+        tracing::warn!(
+            update_mode = %info.update_mode,
+            "健康检查返回降级状态：MMDB 数据库尚未加载"
+        );
         (StatusCode::SERVICE_UNAVAILABLE, "degraded")
     };
 
@@ -159,6 +210,7 @@ async fn handle_health(State(state): State<AppState>) -> (StatusCode, Json<Healt
 }
 
 async fn handle_not_found() -> AppError {
+    tracing::debug!("请求路径未匹配任何路由");
     AppError::NotFound("route not found".to_owned())
 }
 

@@ -123,7 +123,7 @@ impl IntoResponse for AppError {
                     status = status.as_u16(),
                     error_code = self.error_code(),
                     error = %self,
-                    "request failed with internal server error"
+                    "请求处理失败，发生服务端内部错误"
                 );
             }
             StatusCode::SERVICE_UNAVAILABLE => {
@@ -131,10 +131,17 @@ impl IntoResponse for AppError {
                     status = status.as_u16(),
                     error_code = self.error_code(),
                     error = %self,
-                    "request failed because service is unavailable"
+                    "请求处理失败，服务当前不可用"
                 );
             }
-            _ => {}
+            _ => {
+                tracing::debug!(
+                    status = status.as_u16(),
+                    error_code = self.error_code(),
+                    error = %self,
+                    "请求返回客户端错误"
+                );
+            }
         }
 
         (status, Json(self.to_error_response())).into_response()

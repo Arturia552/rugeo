@@ -5,9 +5,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use flate2::read::GzDecoder;
 use maxminddb::Reader;
 use reqwest::{Client, Url};
@@ -134,6 +134,8 @@ impl MmdbUpdater {
             &self.client
         };
         let redacted_url = redact_url(&target.url);
+        let started = Instant::now();
+        tracing::info!(url = %redacted_url, "开始下载远程 MMDB 文件");
 
         let mut request = client.get(target.url.clone());
         if let Some(auth) = &target.basic_auth {
@@ -187,6 +189,13 @@ impl MmdbUpdater {
             )));
         }
 
+        tracing::info!(
+            url = %redacted_url,
+            size_bytes = payload.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "远程 MMDB 文件下载完成"
+        );
+
         Ok(payload)
     }
 }
@@ -226,12 +235,12 @@ pub(crate) fn spawn_updater_task_inner(
             if config.is_update_degraded() {
                 tracing::warn!(
                     path = %config.path.display(),
-                    "periodic mmdb updater disabled: update is enabled without MaxMind credentials or custom_url"
+                    "MMDB 定时更新任务未启动：已开启更新但未配置 MaxMind 凭证或自定义下载地址"
                 );
             } else {
                 tracing::info!(
                     path = %config.path.display(),
-                    "periodic mmdb updater inactive in static_local mode"
+                    "当前为 static_local 静态模式，MMDB 定时更新任务未启用"
                 );
             }
             return;
@@ -244,55 +253,64 @@ pub(crate) fn spawn_updater_task_inner(
                     let sanitized = sanitize_error_message(&error_detail(&err), &config.update);
                     store.record_update_failure(Utc::now(), sanitized.clone());
                     tracing::error!(
-                        mode = %mode,
+                        %mode,
                         error = %sanitized,
-                        "failed to initialize mmdb updater client; periodic updates stopped"
+                        "初始化 MMDB 更新 HTTP 客户端失败，定时更新任务已停止"
                     );
                     return;
                 }
             };
 
         tracing::info!(
-            mode = %mode,
+            %mode,
             interval_secs = interval.as_secs(),
             path = %config.path.display(),
-            "started periodic mmdb updater task"
+            "MMDB 定时更新任务已启动"
         );
 
         loop {
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => {
-                    tracing::info!("mmdb updater task received shutdown signal, exiting");
+                    tracing::info!("MMDB 定时更新任务收到停机信号，正在退出");
                     break;
                 }
                 () = tokio::time::sleep(interval) => {}
             }
 
+            tracing::info!(
+                %mode,
+                path = %config.path.display(),
+                "到达更新周期，开始执行 MMDB 远程更新"
+            );
+
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => {
-                    tracing::info!("mmdb updater task cancelled during update cycle due to shutdown");
+                    tracing::info!("收到停机信号，已取消进行中的 MMDB 更新周期");
                     break;
                 }
                 result = updater.update_once(&store, &config) => {
                     match result {
                         Ok(()) => {
                             let health = store.health_info();
+                            let build_time = health
+                                .build_time
+                                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true));
                             tracing::info!(
-                                mode = %mode,
+                                %mode,
                                 path = %config.path.display(),
                                 database_type = health.database_type.as_deref().unwrap_or("unknown"),
-                                build_time = ?health.build_time,
-                                "mmdb database updated and hot-swapped"
+                                build_time = build_time.as_deref().unwrap_or("unknown"),
+                                "MMDB 数据库定时更新并热切换成功"
                             );
                         }
                         Err(err) => {
                             tracing::warn!(
-                                mode = %mode,
+                                %mode,
                                 path = %config.path.display(),
                                 error = %err,
-                                "periodic mmdb update failed; retaining previously loaded database"
+                                "MMDB 定时更新失败，继续保留当前已加载的数据库"
                             );
                         }
                     }
@@ -425,6 +443,8 @@ fn extract_mmdb_from_tar_gz(archive_bytes: &[u8]) -> AppResult<Vec<u8>> {
             continue;
         }
 
+        let entry_path = path.into_owned();
+
         let declared_size = entry.size();
         if declared_size > MAX_MMDB_BYTES as u64 {
             return Err(AppError::Mmdb(format!(
@@ -447,6 +467,11 @@ fn extract_mmdb_from_tar_gz(archive_bytes: &[u8]) -> AppResult<Vec<u8>> {
                 "extracted mmdb entry exceeds maximum allowed size of {MAX_MMDB_BYTES} bytes"
             )));
         }
+        tracing::debug!(
+            entry = %entry_path.display(),
+            size_bytes = buf.len(),
+            "已从 tar.gz 归档中提取 MMDB 文件"
+        );
         return Ok(buf);
     }
 
@@ -549,6 +574,11 @@ fn persist_mmdb_atomically(target_path: &Path, bytes: &[u8]) -> AppResult<()> {
         ))
     })?;
     guard.disarm();
+    tracing::info!(
+        path = %target_path.display(),
+        size_bytes = bytes.len(),
+        "新版本 MMDB 已原子写入本地磁盘"
+    );
     Ok(())
 }
 

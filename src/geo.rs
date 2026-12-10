@@ -5,6 +5,7 @@
 //! handlers via `std::sync::Arc`.
 
 use std::fmt;
+use std::time::Instant;
 
 use country_boundaries::{BOUNDARIES_ODBL_360X180, CountryBoundaries, LatLon};
 use serde::{Deserialize, Serialize};
@@ -79,11 +80,21 @@ impl GeoEngine {
     /// # Errors
     /// Returns [`AppError::Internal`] if the bundled `country-boundaries` dataset fails to decode.
     pub fn new() -> Result<Self, AppError> {
+        let started = Instant::now();
+        tracing::info!("开始加载离线国家边界与时区引擎");
+
         let boundaries =
             CountryBoundaries::from_reader(BOUNDARIES_ODBL_360X180).map_err(|err| {
+                tracing::error!(error = %err, "加载离线国家边界数据集失败");
                 AppError::Internal(format!("failed to load country boundaries dataset: {err}"))
             })?;
         let tz_finder = DefaultFinder::new();
+
+        tracing::info!(
+            tz_data_version = tz_finder.data_version(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "离线国家边界与时区引擎加载完成"
+        );
 
         Ok(Self {
             boundaries,
@@ -189,6 +200,7 @@ fn assemble_geo_result(
     time_zone: Option<String>,
 ) -> Result<GeoLookupResult, AppError> {
     if country_code.is_none() && time_zone.is_none() {
+        tracing::debug!(lat, lon, "该经纬度未匹配到国家或时区");
         return Err(AppError::NotFound(format!(
             "no country or timezone found for coordinates ({lat}, {lon})"
         )));
@@ -200,6 +212,14 @@ fn assemble_geo_result(
         .map_or((None, None), |names| {
             (Some(names.en.to_owned()), Some(names.zh.to_owned()))
         });
+
+    tracing::trace!(
+        lat,
+        lon,
+        country_code = ?country_code,
+        time_zone = ?time_zone,
+        "离线地理引擎反查完成"
+    );
 
     Ok(GeoLookupResult {
         lat,

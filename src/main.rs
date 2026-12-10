@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rugeo::{
     AppError, AppResult, AppState, Config, GeoEngine, LogFormat, LoggingConfig, MmdbStore,
-    build_router, spawn_updater_task,
+    build_router, resolve_config_path_from_env, spawn_updater_task,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -14,30 +14,39 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let config = match Config::load() {
+    let config_path = match resolve_config_path_from_env() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("解析配置文件路径失败: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let config = match Config::from_file(&config_path) {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("failed to load configuration: {err}");
+            eprintln!("加载配置文件失败: {err}");
             return ExitCode::FAILURE;
         }
     };
 
     if let Err(err) = init_logging(&config.logging) {
-        eprintln!("failed to initialize logging: {err}");
+        eprintln!("初始化日志系统失败: {err}");
         return ExitCode::FAILURE;
     }
 
     tracing::info!(
+        config_path = %config_path.display(),
         bind_addr = %config.server.bind_addr(),
         mmdb_path = %config.mmdb.path.display(),
         update_mode = %config.update_mode(),
         log_level = %config.logging.level,
         log_format = %config.logging.format,
-        "starting rugeo server"
+        "配置加载完成，正在启动 rugeo 服务"
     );
 
     if let Err(err) = serve_until(config, wait_for_shutdown_signal()).await {
-        tracing::error!(error = %err, "rugeo server exited with error");
+        tracing::error!(error = %err, "rugeo 服务异常退出");
         return ExitCode::FAILURE;
     }
 
@@ -90,7 +99,7 @@ where
     tracing::info!(
         %local_addr,
         update_mode = %config.update_mode(),
-        "http server listening"
+        "HTTP 服务已启动并开始监听"
     );
 
     let signal_tx = shutdown_tx.clone();
@@ -104,18 +113,18 @@ where
 
     let _ = shutdown_tx.send(true);
     if let Err(err) = updater_handle.await {
-        tracing::error!(error = %err, "mmdb updater background task panicked during shutdown");
+        tracing::error!(error = %err, "停机过程中 MMDB 后台更新任务发生 panic");
     }
 
     serve_result?;
-    tracing::info!("rugeo server stopped gracefully");
+    tracing::info!("rugeo 服务已优雅停止");
     Ok(())
 }
 
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "failed to listen for SIGINT/Ctrl-C signal");
+            tracing::error!(error = %err, "监听 SIGINT/Ctrl-C 信号失败");
             std::future::pending::<()>().await;
         }
     };
@@ -127,7 +136,7 @@ async fn wait_for_shutdown_signal() {
                 signal.recv().await;
             }
             Err(err) => {
-                tracing::error!(error = %err, "failed to install SIGTERM signal handler");
+                tracing::error!(error = %err, "注册 SIGTERM 信号处理器失败");
                 std::future::pending::<()>().await;
             }
         }
@@ -141,10 +150,7 @@ async fn wait_for_shutdown_signal() {
         () = terminate => "SIGTERM",
     };
 
-    tracing::info!(
-        signal,
-        "received shutdown signal, initiating graceful shutdown"
-    );
+    tracing::info!(signal, "收到停机信号，开始优雅停机");
 }
 
 #[cfg(test)]
@@ -200,9 +206,9 @@ mod tests {
             .with_writer(buffer.clone());
 
         let emit = || {
-            tracing::debug!(request_id = 1, "debug event");
-            tracing::info!(endpoint = "/health", status = 200, "info event");
-            tracing::warn!(reason = "degraded", "warn event");
+            tracing::debug!(request_id = 1, "调试日志事件");
+            tracing::info!(endpoint = "/health", status = 200, "信息日志事件");
+            tracing::warn!(reason = "degraded", "告警日志事件");
         };
 
         match logging.format {
@@ -230,18 +236,24 @@ mod tests {
             format: LogFormat::Compact,
         });
         assert!(
-            !compact.contains("debug event"),
+            !compact.contains("调试日志事件"),
             "info filter dropped debug"
         );
-        assert!(compact.contains("info event"), "compact output: {compact}");
-        assert!(compact.contains("warn event"), "compact output: {compact}");
+        assert!(
+            compact.contains("信息日志事件"),
+            "compact output: {compact}"
+        );
+        assert!(
+            compact.contains("告警日志事件"),
+            "compact output: {compact}"
+        );
 
         let pretty = capture_log_output(&LoggingConfig {
             level: "warn".to_owned(),
             format: LogFormat::Pretty,
         });
-        assert!(!pretty.contains("info event"), "warn filter dropped info");
-        assert!(pretty.contains("warn event"), "pretty output: {pretty}");
+        assert!(!pretty.contains("信息日志事件"), "warn filter dropped info");
+        assert!(pretty.contains("告警日志事件"), "pretty output: {pretty}");
 
         let json_out = capture_log_output(&LoggingConfig {
             level: "debug".to_owned(),
@@ -254,5 +266,8 @@ mod tests {
             assert!(parsed.get("level").is_some(), "missing level: {line}");
             assert!(parsed.get("fields").is_some(), "missing fields: {line}");
         }
+        assert!(json_out.contains("调试日志事件"), "json output: {json_out}");
+        assert!(json_out.contains("信息日志事件"), "json output: {json_out}");
+        assert!(json_out.contains("告警日志事件"), "json output: {json_out}");
     }
 }

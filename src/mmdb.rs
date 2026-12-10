@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -195,7 +196,7 @@ impl MmdbStore {
         if config.is_update_degraded() {
             tracing::warn!(
                 path = %config.path.display(),
-                "mmdb auto-update is enabled but no MaxMind credentials or custom_url are configured; degrading to static_local mode"
+                "已开启 MMDB 自动更新但未配置 MaxMind 凭证或自定义下载地址，已自动降级为 static_local 静态模式"
             );
         }
 
@@ -224,17 +225,38 @@ impl MmdbStore {
     }
 
     async fn initialize_from_remote(config: &MmdbConfig, updater: &MmdbUpdater) -> AppResult<Self> {
-        let store = Self::new(config.update_mode());
+        let update_mode = config.update_mode();
+        tracing::info!(
+            path = %config.path.display(),
+            %update_mode,
+            "开始执行首次 MMDB 远程下载"
+        );
+        let store = Self::new(update_mode);
         updater.update_once(&store, config).await.map_err(|err| {
             let detail = match err {
                 AppError::Mmdb(msg) => msg,
                 other => other.to_string(),
             };
+            tracing::error!(
+                path = %config.path.display(),
+                %update_mode,
+                error = %detail,
+                "首次 MMDB 远程下载失败"
+            );
             AppError::Mmdb(format!(
                 "initial mmdb download failed for '{}': {detail}",
                 config.path.display()
             ))
         })?;
+        let health = store.health_info();
+        let build_time = format_optional_time(health.build_time);
+        tracing::info!(
+            path = %config.path.display(),
+            %update_mode,
+            database_type = health.database_type.as_deref().unwrap_or("unknown"),
+            build_time = build_time.as_deref().unwrap_or("unknown"),
+            "首次 MMDB 远程下载并加载完成"
+        );
         Ok(store)
     }
 
@@ -256,13 +278,18 @@ impl MmdbStore {
         let lookup = match reader.lookup(ip) {
             Ok(result) => result,
             // Treat IPv6 lookups in an IPv4-only database as a normal miss.
-            Err(MaxMindDbError::InvalidInput { .. }) => return Ok(None),
+            Err(MaxMindDbError::InvalidInput { .. }) => {
+                tracing::debug!(%ip, "当前 MMDB 仅支持 IPv4，跳过 IPv6 查询并返回未命中");
+                return Ok(None);
+            }
             Err(err) => {
+                tracing::error!(%ip, error = %err, "MMDB 查询 IP 失败");
                 return Err(AppError::Mmdb(format!("failed to look up ip {ip}: {err}")));
             }
         };
 
         let Some(city) = lookup.decode::<geoip2::City<'_>>().map_err(|err| {
+            tracing::error!(%ip, error = %err, "MMDB 解码 IP 记录失败");
             AppError::Mmdb(format!("failed to decode mmdb record for {ip}: {err}"))
         })?
         else {
@@ -309,8 +336,17 @@ impl MmdbStore {
     /// # Errors
     /// Returns [`AppError::Mmdb`] if the payload fails MMDB validation.
     pub fn reload_from_bytes(&self, bytes: Vec<u8>) -> AppResult<()> {
+        let size_bytes = bytes.len();
         let reader = load_validated_reader(bytes)?;
         self.install_local_reader(reader, Utc::now());
+        let health = self.health_info();
+        let build_time = format_optional_time(health.build_time);
+        tracing::info!(
+            database_type = health.database_type.as_deref().unwrap_or("unknown"),
+            build_time = build_time.as_deref().unwrap_or("unknown"),
+            size_bytes,
+            "MMDB 数据库已完成内存热切换"
+        );
         Ok(())
     }
 
@@ -393,8 +429,16 @@ async fn try_load_local_store(
     config: &MmdbConfig,
     update_mode: UpdateMode,
 ) -> AppResult<Option<MmdbStore>> {
+    let started = Instant::now();
+    tracing::info!(
+        path = %config.path.display(),
+        %update_mode,
+        "开始加载本地 MMDB 数据库"
+    );
+
     match tokio::fs::read(&config.path).await {
         Ok(bytes) => {
+            let size_bytes = bytes.len();
             let reader_result = tokio::task::spawn_blocking(move || load_validated_reader(bytes))
                 .await
                 .map_err(|err| AppError::Internal(format!("mmdb load task failed: {err}")))?;
@@ -404,17 +448,25 @@ async fn try_load_local_store(
                     let store = MmdbStore::new(update_mode);
                     store.install_local_reader(reader, Utc::now());
                     let health = store.health_info();
+                    let build_time = format_optional_time(health.build_time);
                     tracing::info!(
                         path = %config.path.display(),
                         database_type = health.database_type.as_deref().unwrap_or("unknown"),
-                        build_time = ?health.build_time,
+                        build_time = build_time.as_deref().unwrap_or("unknown"),
+                        size_bytes,
+                        elapsed_ms = started.elapsed().as_millis(),
                         update_mode = %health.update_mode,
-                        "loaded local mmdb database"
+                        "本地 MMDB 数据库加载成功"
                     );
                     Ok(Some(store))
                 }
                 Err(err) => {
                     if update_mode == UpdateMode::StaticLocal {
+                        tracing::error!(
+                            path = %config.path.display(),
+                            error = %err,
+                            "本地 MMDB 数据库校验失败且远程更新已禁用"
+                        );
                         return Err(AppError::Mmdb(format!(
                             "local mmdb '{}' is invalid and remote updates are disabled: {err}",
                             config.path.display()
@@ -422,9 +474,9 @@ async fn try_load_local_store(
                     }
                     tracing::warn!(
                         path = %config.path.display(),
-                        update_mode = %update_mode,
+                        %update_mode,
                         error = %err,
-                        "local mmdb database is invalid; attempting initial remote download"
+                        "本地 MMDB 数据库校验失败，将尝试执行首次远程下载"
                     );
                     Ok(None)
                 }
@@ -432,6 +484,10 @@ async fn try_load_local_store(
         }
         Err(io_err) if io_err.kind() == ErrorKind::NotFound => {
             if update_mode == UpdateMode::StaticLocal {
+                tracing::error!(
+                    path = %config.path.display(),
+                    "本地 MMDB 文件不存在且远程更新已禁用"
+                );
                 return Err(AppError::Mmdb(format!(
                     "local mmdb '{}' does not exist and remote updates are disabled",
                     config.path.display()
@@ -439,13 +495,18 @@ async fn try_load_local_store(
             }
             tracing::info!(
                 path = %config.path.display(),
-                update_mode = %update_mode,
-                "local mmdb file not found; attempting initial remote download"
+                %update_mode,
+                "本地 MMDB 文件不存在，将尝试执行首次远程下载"
             );
             Ok(None)
         }
         Err(io_err) => {
             if update_mode == UpdateMode::StaticLocal {
+                tracing::error!(
+                    path = %config.path.display(),
+                    error = %io_err,
+                    "静态模式下读取本地 MMDB 文件失败"
+                );
                 return Err(AppError::Mmdb(format!(
                     "failed to read local mmdb '{}' in static_local mode: {io_err}",
                     config.path.display()
@@ -453,9 +514,9 @@ async fn try_load_local_store(
             }
             tracing::warn!(
                 path = %config.path.display(),
-                update_mode = %update_mode,
+                %update_mode,
                 error = %io_err,
-                "failed to read local mmdb file; attempting initial remote download"
+                "读取本地 MMDB 文件失败，将尝试执行首次远程下载"
             );
             Ok(None)
         }
@@ -496,7 +557,15 @@ pub(crate) fn validate_mmdb_slice(bytes: &[u8]) -> AppResult<()> {
         ));
     }
 
-    validate_reader_records(&reader)
+    validate_reader_records(&reader)?;
+    tracing::debug!(
+        size_bytes = bytes.len(),
+        database_type = %meta.database_type,
+        node_count = meta.node_count,
+        ip_version = meta.ip_version,
+        "MMDB 内存结构与抽样校验通过"
+    );
+    Ok(())
 }
 
 /// Validates MMDB bytes in memory and constructs an owning [`Reader<Vec<u8>>`].
@@ -560,6 +629,10 @@ fn build_time_from_epoch(build_epoch: u64) -> Option<DateTime<Utc>> {
     i64::try_from(build_epoch)
         .ok()
         .and_then(|secs| DateTime::from_timestamp(secs, 0))
+}
+
+fn format_optional_time(ts: Option<DateTime<Utc>>) -> Option<String> {
+    ts.map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 #[cfg(test)]
