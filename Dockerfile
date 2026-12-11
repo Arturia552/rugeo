@@ -19,6 +19,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=builder /usr/src/rugeo/target/release/rugeo /app/rugeo
+COPY config.example.toml /app/config.toml
 
 # Default configuration file mount path; override with RUGEO_CONFIG or --config.
 ENV RUGEO_CONFIG=/app/config.toml

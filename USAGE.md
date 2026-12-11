@@ -173,79 +173,29 @@ curl -s "http://127.0.0.1:8080/v1/geo?lat=39.9289&lon=116.3883"
 | `503` | `service_unavailable` | MMDB 数据库未就绪 |
 | `500` | `internal_error` | 服务端内部错误（不向客户端暴露内部细节） |
 
-## Docker 构建与运行
+## Docker 启动
 
-### 镜像约定
+在项目根目录运行 `docker build -t rugeo:latest .` 构建镜像。旧镜像需要重新构建才能导出配置。
 
-- 二进制路径：`/app/rugeo`（`ENTRYPOINT ["/app/rugeo"]`）
-- 工作目录：`/app`
-- 非 root 运行用户：`rugeo`（UID `10001`，GID `10001`）
-- 暴露端口：`8080`
-- 默认配置文件环境变量：`RUGEO_CONFIG=/app/config.toml`
-- 默认 MMDB 数据目录：`/app/data`（与配置模板中 `mmdb.path = "data/GeoLite2-City.mmdb"` 一致）
-
-### 构建镜像
-
-如使用 Release 提供的 Linux amd64 镜像，下载对应版本的附件后即可导入。例如：
+首次部署时，在部署目录启动临时容器并导出配置。已有 `config.toml` 文件可跳过此步。如果它是之前误建的空目录，先执行 `rmdir config.toml`。
 
 ```bash
-docker load -i rugeo-v0.1.0-linux-amd64.tar.gz
+docker run -d --name rugeo-init --entrypoint sleep rugeo:latest infinity
+docker cp rugeo-init:/app/config.toml ./config.toml
+docker rm -fv rugeo-init
 ```
 
-导入后的镜像名为 `rugeo:v0.1.0`，可用在下方运行命令中。也可以从源码构建：
-
-```bash
-docker build -t rugeo:latest .
-```
-
-### 运行容器（静态本地模式）
-
-将准备好的 `config.toml`（设置 `mmdb.update.enabled = false`）和包含 `GeoLite2-City.mmdb` 的 `data/` 目录只读挂载到容器：
-
-```bash
-docker run -d \
-  --name rugeo \
-  -p 8080:8080 \
-  -v "$(pwd)/config.toml:/app/config.toml:ro" \
-  -v "$(pwd)/data:/app/data:ro" \
-  rugeo:latest
-```
-
-### 运行容器（自动更新模式）
-
-自动更新需要在 MMDB 所在目录创建临时文件并执行原子重命名，因此必须挂载整个数据目录并确保非 root 用户（UID/GID `10001:10001`）有写权限（或使用 Docker 命名卷）：
+默认配置会自动下载和更新数据库。给容器用户授予数据目录写权限后，启动服务：
 
 ```bash
 mkdir -p data
-chown 10001:10001 data
-
-docker run -d \
-  --name rugeo \
-  -p 8080:8080 \
-  -v "$(pwd)/config.toml:/app/config.toml:ro" \
-  -v "$(pwd)/data:/app/data" \
+sudo chown 10001:10001 data
+docker run -d --name rugeo -p 8080:8080 \
+  --mount "type=bind,src=$PWD/config.toml,dst=/app/config.toml,readonly" \
+  --mount "type=bind,src=$PWD/data,dst=/app/data" \
   rugeo:latest
 ```
 
-### 覆盖配置文件路径
+如果已有启动失败的同名容器，先用 `docker rm rugeo` 移除已退出的容器，再执行启动命令。
 
-可通过 `RUGEO_CONFIG` 环境变量或 `--config` 参数覆盖默认配置路径：
-
-```bash
-# 通过环境变量指定
-docker run -d \
-  --name rugeo \
-  -p 8080:8080 \
-  -e RUGEO_CONFIG=/etc/rugeo/config.toml \
-  -v "$(pwd)/config.toml:/etc/rugeo/config.toml:ro" \
-  -v "$(pwd)/data:/app/data" \
-  rugeo:latest
-
-# 通过命令行参数覆盖
-docker run -d \
-  --name rugeo \
-  -p 8080:8080 \
-  -v "$(pwd)/config.toml:/etc/rugeo/config.toml:ro" \
-  -v "$(pwd)/data:/app/data" \
-  rugeo:latest --config /etc/rugeo/config.toml
-```
+离线部署时，将 `config.toml` 中 `[mmdb.update]` 下的 `enabled` 设为 `false`，并在启动前将数据库放入 `data/GeoLite2-City.mmdb`。此时可跳过 `chown`，在 data 挂载行末尾的引号内加上 `,readonly`。
