@@ -16,6 +16,8 @@ config.toml
 
 # Files not required for release binary build
 Dockerfile
+docker-compose.yml
+deploy.sh
 .dockerignore
 USAGE.md
 /.github

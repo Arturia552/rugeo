@@ -41,24 +41,25 @@ jobs:
       - name: Build and export Linux amd64 image
         shell: bash
         run: |
-          docker build --platform linux/amd64 -t "$IMAGE" .
+          docker build --platform linux/amd64 -t "$IMAGE" -t rugeo:latest .
           status=0
           output=$(docker run --rm "$IMAGE" --config /missing-ci.toml 2>&1) || status=$?
           test "$status" -eq 1
           grep -F '/missing-ci.toml' <<< "$output"
-          docker save "$IMAGE" | gzip > "$RUNNER_TEMP/$ASSET"
+          docker save "$IMAGE" rugeo:latest | gzip > "$RUNNER_TEMP/$ASSET"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/$ASSET" --verify-tag --generate-notes
+            gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/$ASSET" deploy.sh --verify-tag --generate-notes
           fi
       - name: Verify published image
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$GITHUB_REF_NAME" --pattern "$ASSET" --dir "$RUNNER_TEMP/verify"
-          docker image rm "$IMAGE"
+          docker image rm "$IMAGE" rugeo:latest
           docker load -i "$RUNNER_TEMP/verify/$ASSET"
           test "$(docker inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = linux/amd64
+          test "$(docker image inspect --format '{{.Id}}' rugeo:latest)" = "$(docker image inspect --format '{{.Id}}' "$IMAGE")"

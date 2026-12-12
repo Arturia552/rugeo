@@ -26,9 +26,6 @@ ENV RUGEO_CONFIG=/app/config.toml
 
 EXPOSE 8080
 
-# MMDB data directory matching default mmdb.path = "data/GeoLite2-City.mmdb".
-VOLUME ["/app/data"]
-
 USER 10001:10001
 
 ENTRYPOINT ["/app/rugeo"]

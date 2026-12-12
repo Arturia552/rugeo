@@ -87,6 +87,8 @@ cp config.example.toml config.toml
 
 ## API 调用示例
 
+以下示例使用本地启动的默认端口 `8080`。通过 Docker 访问时，请将地址中的端口改为 `8211`。
+
 ### 1. 健康检查
 
 ```bash
@@ -175,27 +177,74 @@ curl -s "http://127.0.0.1:8080/v1/geo?lat=39.9289&lon=116.3883"
 
 ## Docker 启动
 
-在项目根目录运行 `docker build -t rugeo:latest .` 构建镜像。旧镜像需要重新构建才能导出配置。
+### 一键部署
 
-首次部署时，在部署目录启动临时容器并导出配置。已有 `config.toml` 文件可跳过此步。如果它是之前误建的空目录，先执行 `rmdir config.toml`。
+在装有 Docker 和 Compose 插件的 Linux 主机上，将 `deploy.sh` 和一个 `rugeo-v*-linux-amd64.tar.gz` 发布包放在独立的部署目录中，然后运行脚本。
 
 ```bash
-docker run -d --name rugeo-init --entrypoint sleep rugeo:latest infinity
-docker cp rugeo-init:/app/config.toml ./config.toml
-docker rm -fv rugeo-init
+bash deploy.sh
 ```
 
-默认配置会自动下载和更新数据库。给容器用户授予数据目录写权限后，启动服务：
+脚本自动导入镜像并设置 Docker 主机上的 `rugeo:latest` 标签，首次部署时从镜像复制 `config.toml`，生成 `docker-compose.yml` 并启动服务。脚本保留已有的非空配置和 Compose 文件，拒绝这两个文件的符号链接。修改配置后执行 `docker compose restart rugeo`。
+
+有多个发布包时可指定文件，例如 `bash deploy.sh rugeo-v0.1.1-linux-amd64.tar.gz`。没有发布包时，脚本优先使用本地 `rugeo:latest`，没有该镜像时从同目录的 Dockerfile 构建。`v0.1.0` 需要提前准备好 `config.toml`。
+
+首次启动需等待数据库下载完成，再检查服务状态。
 
 ```bash
-mkdir -p data
-sudo chown 10001:10001 data
-docker run -d --name rugeo -p 8080:8080 \
+curl -fsS http://127.0.0.1:8211/health
+```
+
+### 手动准备镜像
+
+从源码构建或导入发布包后，统一使用 `rugeo:latest` 启动。
+
+在项目根目录从源码构建镜像。
+
+```bash
+docker build -t rugeo:latest .
+```
+
+使用发布包时，执行 `docker load -i <发布包文件名>` 即可导入版本标签和 `rugeo:latest`。旧版 `v0.1.0` 和 `v0.1.1` 只包含版本标签，导入后需按实际版本补上 `latest`。以 `v0.1.1` 为例。
+
+```bash
+docker tag rugeo:v0.1.1 rugeo:latest
+```
+
+### 启动前将 config.toml 复制到宿主机
+
+使用 Compose 时，先将项目中的 `docker-compose.yml` 放到部署目录。在宿主机的部署目录执行以下命令，从镜像复制配置文件。已有非空 `config.toml` 时保留原文件。
+
+```bash
+if [ ! -s ./config.toml ]; then
+  cid=$(docker create rugeo:latest) &&
+    docker cp "$cid:/app/config.toml" ./config.toml &&
+    docker rm -v "$cid"
+fi
+```
+
+`v0.1.0` 未内置模板，请改用 `cp config.example.toml config.toml` 从源码复制。宿主机可直接编辑 `config.toml`，容器只读挂载该文件。
+
+以下两种启动方式任选其一。宿主机端口 `8211` 映射到容器端口 `8080`，保留配置中的 `server.port = 8080`。启动后可访问 `http://127.0.0.1:8211/health`。
+
+默认配置会自动下载和更新数据库，文件保存在容器内的 `/app/data`。重启容器会保留数据库，删除并重建容器后需要重新下载。
+
+### Docker Compose
+
+在 `docker-compose.yml` 和 `config.toml` 所在目录执行以下命令。Compose 只使用本地已构建或导入的 `rugeo:latest`。
+
+```bash
+docker compose up -d
+```
+
+修改配置后执行 `docker compose restart rugeo`。停止并删除容器可执行 `docker compose down`。
+
+### docker run
+
+```bash
+docker run -d --name rugeo -p 8211:8080 \
   --mount "type=bind,src=$PWD/config.toml,dst=/app/config.toml,readonly" \
-  --mount "type=bind,src=$PWD/data,dst=/app/data" \
   rugeo:latest
 ```
 
-如果已有启动失败的同名容器，先用 `docker rm rugeo` 移除已退出的容器，再执行启动命令。
-
-离线部署时，将 `config.toml` 中 `[mmdb.update]` 下的 `enabled` 设为 `false`，并在启动前将数据库放入 `data/GeoLite2-City.mmdb`。此时可跳过 `chown`，在 data 挂载行末尾的引号内加上 `,readonly`。
+修改宿主机上的 `config.toml` 后，执行 `docker restart rugeo` 重新加载配置。

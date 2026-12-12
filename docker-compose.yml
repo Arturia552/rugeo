@@ -1,0 +1,14 @@
+services:
+  rugeo:
+    image: rugeo:latest
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "8211:8080"
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /app/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
