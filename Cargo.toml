@@ -8,7 +8,7 @@ arc-swap = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 country-boundaries = "1"
 flate2 = "1"
-jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 maxminddb = "0.33"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }

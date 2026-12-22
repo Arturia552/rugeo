@@ -10,12 +10,14 @@ use axum::extract::{Query, State};
 use axum::http::{Request, Response, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
+use jiff::{Timestamp, tz::TimeZone};
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 
+use crate::config::NonPublicIpConfig;
 use crate::error::{AppError, AppResult};
-use crate::geo::GeoEngine;
+use crate::geo::{GeoEngine, GeoLookupResult};
 use crate::mmdb::MmdbStore;
 use crate::model::{GeoLookupResponse, HealthResponse, IpLookupResponse};
 
@@ -26,6 +28,8 @@ const MAX_REFLECTED_INPUT_LEN: usize = 64;
 pub struct AppState {
     geo_engine: Arc<GeoEngine>,
     mmdb_store: MmdbStore,
+    non_public_time_zone: TimeZone,
+    non_public_location: Arc<GeoLookupResult>,
 }
 
 const _: () = {
@@ -37,10 +41,23 @@ impl AppState {
     /// Creates a new [`AppState`] combining the offline geo engine and lock-free MMDB store.
     #[must_use]
     pub fn new(geo_engine: Arc<GeoEngine>, mmdb_store: MmdbStore) -> Self {
-        Self {
+        Self::with_non_public_ip(geo_engine, mmdb_store, NonPublicIpConfig::default())
+            .expect("valid default location")
+    }
+
+    pub fn with_non_public_ip(
+        geo_engine: Arc<GeoEngine>,
+        mmdb_store: MmdbStore,
+        config: NonPublicIpConfig,
+    ) -> AppResult<Self> {
+        config.validate_time_zone()?;
+        let location = geo_engine.lookup_geo(config.lat, config.lon)?;
+        Ok(Self {
             geo_engine,
             mmdb_store,
-        }
+            non_public_time_zone: config.time_zone,
+            non_public_location: Arc::new(location),
+        })
     }
 
     /// Returns a reference to the offline reverse geolocation and timezone engine.
@@ -107,7 +124,28 @@ async fn handle_ip_lookup(
     let pairs = extract_query_pairs(query)?;
     let ip = parse_ip_query(&pairs)?;
 
-    let Some(record) = state.mmdb_store.lookup_ip(ip)? else {
+    if !is_public_ip(ip) {
+        let location = &state.non_public_location;
+        let zone = &state.non_public_time_zone;
+        let offset = zone.to_offset(Timestamp::now());
+        let utc_offset = if offset.seconds() % 3600 == 0 {
+            format!("UTC{:+}", offset.seconds() / 3600)
+        } else {
+            format!("UTC{offset}")
+        };
+        return Ok(Json(IpLookupResponse {
+            ip: ip.to_string(),
+            time_zone: zone.iana_name().map(str::to_owned),
+            utc_offset: Some(utc_offset),
+            lat: Some(location.lat),
+            lon: Some(location.lon),
+            country_code: location.country_code.clone(),
+            country_name_en: location.country_name_en.clone(),
+            country_name_zh: location.country_name_zh.clone(),
+        }));
+    }
+
+    let Some(record) = state.mmdb_store.lookup_ip(ip.to_canonical())? else {
         tracing::debug!(%ip, "MMDB 未命中该 IP 记录");
         return Err(AppError::NotFound(format!(
             "no geolocation record found for ip {ip}"
@@ -160,6 +198,7 @@ async fn handle_ip_lookup(
 
     Ok(Json(IpLookupResponse {
         ip: ip.to_string(),
+        utc_offset: None,
         lat,
         lon,
         country_code: record.country_code,
@@ -237,6 +276,35 @@ fn extract_required_param<'a>(pairs: &'a [(String, String)], name: &str) -> AppR
     found.ok_or_else(|| AppError::BadRequest(format!("missing required query parameter '{name}'")))
 }
 
+// Global unicast ranges with exceptions from the IANA special-purpose registries.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(addr) => {
+            !addr.is_private()
+                && !addr.is_loopback()
+                && !addr.is_link_local()
+                && !addr.is_documentation()
+                && !matches!(
+                    addr.octets(),
+                    [0 | 224..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, 0..=8 | 11..=255]
+                        | [192, 88, 99, _]
+                        | [198, 18 | 19, ..]
+                )
+        }
+        IpAddr::V6(addr) => match addr.segments() {
+            [0x64, 0xff9b, 0, 0, 0, 0, ..] => true,
+            [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
+            | [0x2001, 3 | 0x20..=0x3f, ..]
+            | [0x2001, 4, 0x112, ..] => true,
+            [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..] => false,
+            [0x2000..=0x3fff, ..] => true,
+            _ => false,
+        },
+    }
+}
+
 fn parse_ip_query(pairs: &[(String, String)]) -> AppResult<IpAddr> {
     let raw = extract_required_param(pairs, "ip")?;
     if raw.is_empty() {
@@ -285,6 +353,23 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    #[test]
+    fn public_addresses_outside_special_ranges_still_use_mmdb() {
+        for ip in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.0.9",
+            "192.0.0.10",
+            "2001:1::1",
+            "2001:3::1",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn parse_ip_query_handles_valid_missing_duplicate_and_invalid() {

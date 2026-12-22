@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{env, fmt, fs};
 
+use jiff::tz::TimeZone;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing_subscriber::EnvFilter;
@@ -97,10 +98,11 @@ impl fmt::Display for LogFormat {
 }
 
 /// Root application configuration loaded from TOML.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
+    pub non_public_ip: NonPublicIpConfig,
     pub mmdb: MmdbConfig,
     pub logging: LoggingConfig,
 }
@@ -164,6 +166,9 @@ impl Config {
     /// Returns [`AppError::Config`] describing the first invalid setting encountered.
     pub fn validate(&self) -> AppResult<()> {
         self.server.validate()?;
+        crate::geo::validate_coordinates(self.non_public_ip.lat, self.non_public_ip.lon)
+            .map_err(|err| AppError::Config(format!("non_public_ip: {err}")))?;
+        self.non_public_ip.validate_time_zone()?;
         self.mmdb.validate()?;
         self.logging.validate()?;
         Ok(())
@@ -180,6 +185,41 @@ impl Config {
     #[must_use]
     pub fn is_update_degraded(&self) -> bool {
         self.mmdb.is_update_degraded()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NonPublicIpConfig {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(deserialize_with = "deserialize_time_zone")]
+    pub time_zone: TimeZone,
+}
+
+fn deserialize_time_zone<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TimeZone, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    TimeZone::get(&name).map_err(serde::de::Error::custom)
+}
+
+impl Default for NonPublicIpConfig {
+    fn default() -> Self {
+        Self {
+            lat: 31.2304,
+            lon: 121.4737,
+            time_zone: TimeZone::get("Asia/Shanghai").expect("bundled Asia/Shanghai time zone"),
+        }
+    }
+}
+
+impl NonPublicIpConfig {
+    pub(crate) fn validate_time_zone(&self) -> AppResult<()> {
+        if self.time_zone.iana_name().is_none() {
+            return Err(AppError::Config(
+                "non_public_ip.time_zone must be a valid IANA time zone".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -671,6 +711,10 @@ mod tests {
         let cfg = Config::from_toml_str("").expect("parse empty config");
         assert_eq!(cfg.server.host, "0.0.0.0");
         assert_eq!(cfg.server.port, 8080);
+        assert_eq!(
+            cfg.non_public_ip.time_zone.iana_name(),
+            Some("Asia/Shanghai")
+        );
         assert_eq!(cfg.server.bind_addr(), "0.0.0.0:8080");
         assert_eq!(cfg.mmdb.path, PathBuf::from("data/GeoLite2-City.mmdb"));
         assert!(cfg.mmdb.update.enabled);
@@ -683,6 +727,15 @@ mod tests {
         assert_eq!(cfg.logging.format, LogFormat::Compact);
         assert_eq!(cfg.update_mode(), UpdateMode::StaticLocal);
         assert!(cfg.is_update_degraded());
+    }
+
+    #[test]
+    fn validates_non_public_ip_defaults() {
+        let cfg = Config::from_toml_str("[non_public_ip]\ntime_zone = 'UTC'").unwrap();
+        assert_eq!(cfg.non_public_ip.time_zone.iana_name(), Some("UTC"));
+        for field in ["time_zone = 'Invalid/Zone'", "lat = 91.0", "lon = -181.0"] {
+            assert!(Config::from_toml_str(&format!("[non_public_ip]\n{field}")).is_err());
+        }
     }
 
     #[test]

@@ -26,6 +26,9 @@ cp config.example.toml config.toml
 | --- | --- | --- |
 | `server.host` | `"0.0.0.0"` | 监听 IP 地址或 `"localhost"` |
 | `server.port` | `8080` | 监听端口（需大于 0） |
+| `non_public_ip.lat` | `31.2304` | 非公网 IP 的默认纬度 |
+| `non_public_ip.lon` | `121.4737` | 非公网 IP 的默认经度 |
+| `non_public_ip.time_zone` | `"Asia/Shanghai"` | 非公网 IP 使用的 IANA 时区 |
 | `mmdb.path` | `"data/GeoLite2-City.mmdb"` | 本地 MMDB 文件路径 |
 | `mmdb.update.enabled` | `true` | 是否启用远程自动更新 |
 | `mmdb.update.interval_hours` | `24` | 定时更新间隔（小时，需大于 0） |
@@ -132,7 +135,26 @@ curl -s -G --data-urlencode "ip=2400:3200::1" "http://127.0.0.1:8080/v1/ip"
 }
 ```
 
-部分命中（仅包含部分地理字段）仍返回 `200 OK`，缺失字段为 `null`；无匹配记录或记录无有效字段时返回 `404 Not Found`。
+公网 IP 部分命中时返回 `200 OK`，缺失字段为 `null`。无匹配记录或记录无有效字段时返回 `404 Not Found`。
+
+非公网 IP（含私有地址、回环、链路本地、运营商共享地址、组播及文档保留地址）跳过 MMDB 查询。IPv4 映射的 IPv6 地址按对应的 IPv4 地址判断。
+
+接口返回 `[non_public_ip]` 配置的默认位置和时区。国家代码和中英文名称由默认坐标反查得到，`utc_offset` 按查询时的时区规则计算。这些默认值不代表设备的真实位置。更换默认城市时请同时修改坐标和时区。
+
+默认配置下，查询 `192.168.1.1` 返回 `200 OK`。
+
+```json
+{
+  "ip": "192.168.1.1",
+  "time_zone": "Asia/Shanghai",
+  "utc_offset": "UTC+8",
+  "lat": 31.2304,
+  "lon": 121.4737,
+  "country_code": "CN",
+  "country_name_en": "China",
+  "country_name_zh": "中国"
+}
+```
 
 ### 3. 经纬度反查
 

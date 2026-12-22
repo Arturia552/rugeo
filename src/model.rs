@@ -8,6 +8,8 @@ use crate::config::UpdateMode;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpLookupResponse {
     pub ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utc_offset: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub country_code: Option<String>,
@@ -79,6 +81,7 @@ mod tests {
     fn ip_lookup_response_matches_flat_contract() {
         let dto = IpLookupResponse {
             ip: "8.8.8.8".to_owned(),
+            utc_offset: None,
             lat: Some(37.751),
             lon: Some(-97.822),
             country_code: Some("US".to_owned()),

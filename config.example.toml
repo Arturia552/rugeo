@@ -5,6 +5,11 @@
 host = "0.0.0.0"
 port = 8080
 
+[non_public_ip]
+lat = 31.2304
+lon = 121.4737
+time_zone = "Asia/Shanghai"
+
 [mmdb]
 path = "data/GeoLite2-City.mmdb"
 

@@ -150,7 +150,7 @@ impl GeoEngine {
     }
 }
 
-fn validate_coordinates(lat: f64, lon: f64) -> Result<(), AppError> {
+pub(crate) fn validate_coordinates(lat: f64, lon: f64) -> Result<(), AppError> {
     if !lat.is_finite() {
         return Err(AppError::InvalidCoordinates(
             "lat must be a finite number".to_owned(),

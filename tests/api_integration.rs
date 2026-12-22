@@ -12,6 +12,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use jiff::Timestamp;
+use jiff::tz::{TimeZone, offset};
+use rugeo::config::NonPublicIpConfig;
 use rugeo::{
     AppState, GeoEngine, GeoLookupResponse, HealthResponse, IpLookupResponse, MmdbConfig,
     MmdbStore, UpdateMode, build_router, spawn_updater_task,
@@ -143,7 +145,7 @@ fn fixture_v1_mmdb() -> Vec<u8> {
         )
         // Partial hit: country code & EN name only, no zh-CN, no coordinates, no time_zone.
         .insert_ipv4(
-            Ipv4Addr::new(198, 51, 100, 10),
+            Ipv4Addr::new(8, 8, 4, 10),
             32,
             mmdb_fixture::CityRecord {
                 country_code: Some("JP"),
@@ -156,7 +158,7 @@ fn fixture_v1_mmdb() -> Vec<u8> {
         )
         // Partial hit: open-ocean coordinates only (no country, no MMDB time_zone -> GeoEngine enriches Etc/GMT).
         .insert_ipv4(
-            Ipv4Addr::new(198, 51, 100, 20),
+            Ipv4Addr::new(8, 8, 4, 20),
             32,
             mmdb_fixture::CityRecord {
                 country_code: None,
@@ -169,7 +171,7 @@ fn fixture_v1_mmdb() -> Vec<u8> {
         )
         // Partial hit: time_zone only.
         .insert_ipv4(
-            Ipv4Addr::new(198, 51, 100, 30),
+            Ipv4Addr::new(8, 8, 4, 30),
             32,
             mmdb_fixture::CityRecord {
                 country_code: None,
@@ -182,7 +184,7 @@ fn fixture_v1_mmdb() -> Vec<u8> {
         )
         // Empty record: exists in trie but carries zero geolocation fields -> must return 404.
         .insert_ipv4(
-            Ipv4Addr::new(198, 51, 100, 40),
+            Ipv4Addr::new(8, 8, 4, 40),
             32,
             mmdb_fixture::CityRecord::default(),
         )
@@ -221,6 +223,87 @@ fn fixture_v2_mmdb() -> Vec<u8> {
 
 fn build_test_app(store: MmdbStore) -> Router {
     build_router(AppState::new(geo_engine(), store))
+}
+
+#[test]
+fn with_non_public_ip_requires_an_iana_time_zone() {
+    let build = |time_zone| {
+        AppState::with_non_public_ip(
+            geo_engine(),
+            MmdbStore::new(UpdateMode::StaticLocal),
+            NonPublicIpConfig {
+                time_zone,
+                ..Default::default()
+            },
+        )
+    };
+
+    assert!(matches!(
+        build(TimeZone::fixed(offset(8))),
+        Err(rugeo::AppError::Config(_))
+    ));
+    build(TimeZone::get("Asia/Tokyo").unwrap()).expect("accept a named IANA time zone");
+}
+
+#[tokio::test]
+async fn non_public_ips_use_the_default_zone_without_mmdb() {
+    let app = build_test_app(MmdbStore::new(UpdateMode::StaticLocal));
+    for ip in [
+        "10.0.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "192.0.2.1",
+        "198.18.0.1",
+        "::",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:db8::1",
+        "::ffff:192.168.1.1",
+    ] {
+        let (status, _, json) =
+            read_json_response(send_get(&app, &format!("/v1/ip?ip={ip}")).await).await;
+        assert_eq!(status, StatusCode::OK, "{ip}");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "ip": ip, "time_zone": "Asia/Shanghai", "utc_offset": "UTC+8",
+                "lat": 31.2304, "lon": 121.4737, "country_code": "CN",
+                "country_name_en": "China", "country_name_zh": "中国"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_public_zone_overrides_loopback_record_but_not_public_ips() {
+    let store = MmdbStore::from_bytes(fixture_v1_mmdb(), UpdateMode::StaticLocal).unwrap();
+    let config = rugeo::Config::from_toml_str(
+        "[non_public_ip]\nlat = 27.7172\nlon = 85.3240\ntime_zone = 'Asia/Kathmandu'",
+    )
+    .unwrap();
+    let app = build_router(
+        AppState::with_non_public_ip(geo_engine(), store, config.non_public_ip).unwrap(),
+    );
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=127.0.0.1").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["time_zone"], "Asia/Kathmandu");
+    assert_eq!(json["utc_offset"], "UTC+05:45");
+    assert_eq!(json["country_code"], "NP");
+    assert_eq!(json["lat"], 27.7172);
+    assert_eq!(json["lon"], 85.324);
+    let (status, _, json) =
+        read_json_response(send_get(&app, "/v1/ip?ip=::ffff:8.8.8.8").await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["time_zone"], "America/Chicago");
+    assert!(json.get("utc_offset").is_none());
 }
 
 #[tokio::test]
@@ -288,8 +371,7 @@ async fn ip_lookup_partial_hits_and_404_distinction() {
     let app = build_test_app(store);
 
     // Partial hit: country code and EN name only.
-    let (status, _, json) =
-        read_json_response(send_get(&app, "/v1/ip?ip=198.51.100.10").await).await;
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=8.8.4.10").await).await;
     assert_eq!(status, StatusCode::OK);
     assert_flat_keys(
         &json,
@@ -304,7 +386,7 @@ async fn ip_lookup_partial_hits_and_404_distinction() {
         ],
     );
     let jp: IpLookupResponse = serde_json::from_value(json).expect("decode partial JP");
-    assert_eq!(jp.ip, "198.51.100.10");
+    assert_eq!(jp.ip, "8.8.4.10");
     assert_eq!(jp.lat, None);
     assert_eq!(jp.lon, None);
     assert_eq!(jp.country_code.as_deref(), Some("JP"));
@@ -313,8 +395,7 @@ async fn ip_lookup_partial_hits_and_404_distinction() {
     assert_eq!(jp.time_zone, None);
 
     // Partial hit: coordinates only, enriched with nautical timezone via GeoEngine.
-    let (status, _, json) =
-        read_json_response(send_get(&app, "/v1/ip?ip=198.51.100.20").await).await;
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=8.8.4.20").await).await;
     assert_eq!(status, StatusCode::OK);
     let ocean: IpLookupResponse = serde_json::from_value(json).expect("decode partial ocean");
     assert_eq!(ocean.lat, Some(0.0));
@@ -325,8 +406,7 @@ async fn ip_lookup_partial_hits_and_404_distinction() {
     assert_eq!(ocean.time_zone.as_deref(), Some("Etc/GMT"));
 
     // Partial hit: time_zone only.
-    let (status, _, json) =
-        read_json_response(send_get(&app, "/v1/ip?ip=198.51.100.30").await).await;
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=8.8.4.30").await).await;
     assert_eq!(status, StatusCode::OK);
     let tz_only: IpLookupResponse = serde_json::from_value(json).expect("decode tz-only");
     assert_eq!(tz_only.lat, None);
@@ -335,13 +415,12 @@ async fn ip_lookup_partial_hits_and_404_distinction() {
     assert_eq!(tz_only.time_zone.as_deref(), Some("UTC"));
 
     // Empty MMDB record (all geolocation fields null) -> 404.
-    let (status, _, json) =
-        read_json_response(send_get(&app, "/v1/ip?ip=198.51.100.40").await).await;
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=8.8.4.40").await).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_flat_error(&json, "not_found");
 
     // Unmapped IP -> 404.
-    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=192.0.2.1").await).await;
+    let (status, _, json) = read_json_response(send_get(&app, "/v1/ip?ip=9.9.9.9").await).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_flat_error(&json, "not_found");
 
@@ -419,7 +498,7 @@ async fn ip_lookup_ignores_proxy_headers_and_peer_source_ip() {
     // 2. Explicit ?ip= takes precedence and proxy headers are completely ignored.
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/v1/ip?ip=198.51.100.10")
+        .uri("/v1/ip?ip=8.8.4.10")
         .header("x-forwarded-for", "8.8.8.8")
         .header("x-real-ip", "8.8.8.8")
         .header("forwarded", "for=8.8.8.8")
@@ -428,13 +507,13 @@ async fn ip_lookup_ignores_proxy_headers_and_peer_source_ip() {
     let (status, _, json) = read_json_response(app.clone().oneshot(req).await.expect("call")).await;
     assert_eq!(status, StatusCode::OK);
     let dto: IpLookupResponse = serde_json::from_value(json).expect("decode response");
-    assert_eq!(dto.ip, "198.51.100.10");
+    assert_eq!(dto.ip, "8.8.4.10");
     assert_eq!(dto.country_code.as_deref(), Some("JP"));
 
     // 3. Unmapped ?ip= with proxy headers pointing to a known IP -> still 404 not_found.
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/v1/ip?ip=192.0.2.1")
+        .uri("/v1/ip?ip=9.9.9.9")
         .header("x-forwarded-for", "8.8.8.8")
         .header("x-real-ip", "8.8.8.8")
         .body(Body::empty())

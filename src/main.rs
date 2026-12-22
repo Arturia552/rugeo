@@ -92,10 +92,12 @@ where
     })?;
     let local_addr = listener.local_addr()?;
 
+    let state =
+        AppState::with_non_public_ip(geo_engine, mmdb_store.clone(), config.non_public_ip.clone())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let updater_handle = spawn_updater_task(mmdb_store.clone(), config.mmdb.clone(), shutdown_rx);
+    let updater_handle = spawn_updater_task(mmdb_store, config.mmdb.clone(), shutdown_rx);
 
-    let app = build_router(AppState::new(geo_engine, mmdb_store));
+    let app = build_router(state);
     tracing::info!(
         %local_addr,
         update_mode = %config.update_mode(),
